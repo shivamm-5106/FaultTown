@@ -1,117 +1,134 @@
 # 02 — Architecture
 
-How the lab is built: layers, data models, fault semantics, orchestration and lifecycle.
+How FaultTown is built. This document has two layers:
 
-Decisions locked for v1:
+- **Target architecture** — the full platform (K8s + topology-aware CNI + fault engine + telemetry/graph + dashboard + dataset). Directional; details change at gates.
+- **v1 slice (locked)** — the Phase 4 foundation we build now: a pure Firecracker microVM topology, Go, no Kubernetes runtime.
 
-| Decision | Choice |
+The core invariant across both: **every link is its own interface and its own fault handle.**
+
+---
+
+## A. Target architecture
+
+### A.1 Components
+
+```
+Topology spec (YAML / CRD)  -- declares nodes, links, dependencies
+        |
+        v
+Controller / Orchestrator (Go)
+  - reconciles desired topology -> actual runtime objects
+  - owns experiment lifecycle (boot, warmup, inject, hold, revert, reset)
+        |
+        +--> Node runtime (microVM per node; runtime decided at Phase 5 gate)
+        |      router/switch/host roles, FRR for routers
+        |
+        +--> Topology CNI / link fabric (Go)
+        |      one virtual link per edge, attached as TAP/tap-backed iface
+        |      every link independently controllable
+        |
+        +--> Fault-injection engine (Go)
+        |      link / router / host / service faults
+        |      apply + verify + revert + ground-truth log
+        |
+        +--> Telemetry & analysis
+        |      per-node/link metrics, event stream
+        |      layered dependency graph
+        |      propagation: blast radius, propagation delay, recovery time
+        |
+        +--> Dataset generator
+        |      automated randomized experiments -> labeled cases
+        |
+        +--> Dashboard (React)
+               live topology, fault controls, failure spread, replay
+```
+
+### A.2 Node/runtime model (target)
+
+- Each router/switch/host is a microVM (strong isolation, fast boot/reset).
+- Candidate runtimes (Phase 5 gate): **Kata Containers** (mature K8s path, RuntimeClass+shimv2) vs **firecracker-containerd** (tc-redirect-tap, K8s support limited). Both are microVM paths (no shared kernel). Decision deferred to Phase 5 gate.
+- Fallback path for platform bring-up is also deferred (to be decided when building our own CNI).
+
+### A.3 Network model (target, the key design)
+
+Standard Kubernetes CNI gives a flat pod network. FaultTown cannot use that.
+
+Target CNI behavior (meshnet-style, tap-based microVMs):
+- read topology spec (links/edges);
+- for each edge create a dedicated point-to-point link;
+- attach one endpoint interface per side (TAP/tap-backed path into microVM);
+- return/record deterministic identities so faults can target `link -> exact host object`.
+
+Result: `link l2` maps to a concrete bridge/TAP pair (or equivalent), so `delay/loss/cut/flap` hits only that link. This is the same invariant the v1 slice enforces locally.
+
+Reference study (Phase 5): meshnet-cni, KNE, Kata veth/tap + TC redirection, firecracker-containerd `tc-redirect-tap`.
+
+### A.4 Fault model (target)
+
+| Layer | Examples | Ground truth |
+|---|---|---|
+| link | delay, loss, jitter, corrupt, reorder, rate, cut, flap | device, component(tap/link), type, params, window |
+| router/control-plane | BGP reset, prefix withdraw, ASN mismatch, daemon crash | node, daemon/session, type |
+| node/host | crash, reboot, CPU/mem/disk stress, freeze | node, resource, type |
+| service (hybrid) | latency, error, kill, overload, socket faults | service, node, type |
+
+Every fault: `precheck -> apply -> verify -> (observe) -> revert` and emits a ground-truth record. Unverified = failed experiment.
+
+### A.5 Telemetry / graph / dataset (target)
+
+- Metrics: interface counters, qdisc, BGP state/RIB, probe RTT/loss, node CPU/mem, service RED metrics (hybrid).
+- Events: state transitions (link up/down, BGP FSM changes, fault apply/revert).
+- Layered dependency graph generated from spec: `service -> host -> router/interface -> link -> router`.
+- Propagation measures: blast radius, propagation delay, recovery time.
+- Dataset: randomized experiments, each case = manifest + ground truth + metrics/logs/events (+ traces in hybrid).
+- Baselines/eval: RCAEval-style baselines; hold out whole topologies; compare against real behavior where possible.
+
+### A.6 Dashboard (target)
+
+React UI: live topology graph, fault controls, failure spread animation, experiment timeline/replay. Consumes API/WebSocket from orchestrator. Data/engine first; dashboard is Phase 9.
+
+---
+
+## B. v1 slice (locked) — Phase 4 foundation
+
+This is what we build and validate now. It is deliberately local (no Kubernetes runtime) but preserves the target invariants.
+
+### B.0 Locked decisions
+
+| Decision | Value |
 |---|---|
 | VMM | Firecracker |
 | Guest OS | Alpine Linux |
-| Guest kernel | Firecracker published CI `vmlinux` (ELF) |
-| Privileges | orchestrator run interactively under `sudo` |
+| Kernel | Firecracker CI `vmlinux` (ELF, x86_64) |
+| Language | Go (orchestrator, agent, tooling) |
+| Privilege | run orchestrator interactively under `sudo` |
 | Reset | Firecracker full snapshot + restore |
-| Containers | none (no Docker, no containerlab, no Kata) |
-| Scope of v1 | pure network: 3 routers + 3 hosts |
+| Containers / K8s runtime | none in v1 |
+| Scope | pure network: 3 routers + 3 hosts |
 
----
-
-## 1. Overview
+### B.1 Topology
 
 ```
-                      HOST (Linux, root)
-+---------------------------------------------------------------+
-|  orchestrator (Python)                                        |
-|   topology -> plan -> ip/tc  |  firecracker API  |  vsock RPC |
-|                                                               |
-|   br-mgmt ---- tap-r1-0  tap-r2-0  tap-r3-0  tap-h1-0 ...     |
-|   br-l1   ---- tap-h1-1  tap-r1-1                             |
-|   br-l2   ---- tap-r1-2  tap-r2-1                             |
-|   br-l3   ---- tap-r2-2  tap-r3-1                             |
-|   br-l4   ---- tap-r3-2  tap-h3-1                             |
-|   br-l5   ---- tap-r2-3  tap-h2-1                             |
-|                                                               |
-|   fc-r1  fc-r2  fc-r3  fc-h1  fc-h2  fc-h3   (VMM processes)  |
-+---------------------------------------------------------------+
-        |        |        |        |        |        |
-   +----v--------v--------v--------v--------v--------v----+
-   |  guest r1     r2       r3       h1       h2      h3  |
-   |  Alpine+FRR  Alpine+FRR ...      Alpine hosts        |
-   |  kernel       kernel     kernel   kernel   ...        |
-   +-------------------------------------------------------+
+h1 --- r1 --- r2 --- r3 --- h3
+              |
+              h2
 ```
 
-Router topology (logical):
+Logical roles: routers run FRR (BGP); hosts generate/receive probes. 6 microVMs, 5 data links, 1 mgmt bridge.
 
-```
-   h1 --- r1 --- r2 --- r3 --- h3
-                  |
-                  h2
-```
-
-Every edge is a bridge with two TAPs. Every node is one microVM. The orchestrator is the
-only component that touches the host network, the Firecracker API, and the guests.
-
----
-
-## 2. Design principles
-
-1. **One source of truth.** `topology.yaml` generates the bridges, TAPs, MACs, addresses,
-   FRR configs, the graph, and the ground-truth identifiers. Nothing is hand-edited twice.
-2. **The link is the fault boundary.** If you cannot point at the exact host object a fault
-   touches, the fault is not designed yet.
-3. **Verify, do not assume.** Every fault has an `apply`, a `revert`, and a `verify`. An
-   unverified fault is a failed experiment.
-4. **Determinism through reset.** Snapshots are taken after convergence, never mid-run.
-5. **Host-side truth.** Timestamps and measurement cadence come from the host, so guest
-   clock drift cannot corrupt a timeline.
-6. **Real software only.** Real kernel, real FRR, real `tc`. No mock control plane.
-7. **Fail loudly.** Preflight checks abort the run rather than producing plausible garbage.
-
-### Why not containerlab / Kata
-
-Recorded here so the decision is not relitigated:
-
-- containerlab starts nodes with `runtime: docker|podman` and wires links by moving veth
-  ends into a node's network namespace.
-- a Kata guest only sees NICs that Kata creates as virtio devices (from CNI/Multus or
-  annotations). Extra veths in the sandbox namespace do not appear in the guest.
-- a router needs 3+ guest-visible NICs; containerlab+Kata has no supported path for that.
-
-A microVM lab must own the TAP-to-virtio mapping itself. That is the orchestrator.
-
----
-
-## 3. Layer model
-
-| Layer | Owned by | Objects | Fault surface |
-|---|---|---|---|
-| Guest | Alpine + FRR + agent | `eth0..n`, `lo`, routes, BGP |
-| Link | orchestrator | bridge, 2 TAPs, qdiscs | `ip link`, `tc` |
-| VMM | orchestrator | Firecracker process, API socket, snapshots | kill, restore |
-| Host | orchestrator (sudo) | mgmt bridge, state dirs, telemetry |
-
-Rule: a **link fault** never enters the guest; a **service/process fault** does (via the
-agent). Keeping this separation makes faults reproducible.
-
----
-
-## 4. Topology model
-
-### 4.1 Schema
+### B.2 Topology spec (YAML)
 
 ```yaml
 name: pure-3r3h
 seed: 42
-
 defaults:
   vcpu: 1
   mem_mb: 256
-  kernel: kernel/vmlinux
-  base_image: images/alpine-frr.ext4
+  kernel: lab/kernel/vmlinux
+  base_image: lab/images/alpine-frr.ext4
   mgmt_subnet: 172.31.0.0/24
   mgmt_gateway: 172.31.0.1
-
 nodes:
   r1: { role: router, asn: 65001, router_id: 10.0.0.1, loopback: 10.0.0.1/32, mgmt_ip: 172.31.0.11 }
   r2: { role: router, asn: 65002, router_id: 10.0.0.2, loopback: 10.0.0.2/32, mgmt_ip: 172.31.0.12 }
@@ -119,106 +136,57 @@ nodes:
   h1: { role: host, mgmt_ip: 172.31.0.21 }
   h2: { role: host, mgmt_ip: 172.31.0.22 }
   h3: { role: host, mgmt_ip: 172.31.0.23 }
-
 links:
   - { id: l1, a: h1, b: r1, subnet: 10.0.10.0/30, a_ip: 10.0.10.2, b_ip: 10.0.10.1 }
   - { id: l2, a: r1, b: r2, subnet: 10.0.12.0/30, a_ip: 10.0.12.1, b_ip: 10.0.12.2 }
   - { id: l3, a: r2, b: r3, subnet: 10.0.23.0/30, a_ip: 10.0.23.1, b_ip: 10.0.23.2 }
   - { id: l4, a: r3, b: h3, subnet: 10.0.30.0/30, a_ip: 10.0.30.1, b_ip: 10.0.30.2 }
   - { id: l5, a: r2, b: h2, subnet: 10.0.20.0/30, a_ip: 10.0.20.1, b_ip: 10.0.20.2 }
-
 hosts:
   h1: { default_via: 10.0.10.1 }
   h2: { default_via: 10.0.20.1 }
   h3: { default_via: 10.0.30.1 }
-
 probes:
   ping:
     - { from: h1, to: 10.0.30.2, interval_ms: 1000 }
-    - { from: h1, to: 10.0.0.2,  interval_ms: 1000 }
-  iperf:
-    - { from: h1, to: 10.0.30.2, rate: 10m, duration_s: 10 }
 ```
 
-### 4.2 Interface assignment rule
+Rules (enforced by loader):
+- `eth0` is always mgmt (first NIC added to VMM).
+- data NICs `eth1..N` assigned in the order the node's links appear in `links`.
+- MAC = `02:fc:00:00:<node_idx>:<if_idx>`. Guest CID unique per VM.
+- Loader fails on: duplicate IDs, unknown node refs, overlapping subnets, invalid role/ASN/address.
 
-Deterministic, enforced by the loader:
-
-- `eth0` is **always** the management NIC (added first to the VMM).
-- data NICs are `eth1`, `eth2`, ... assigned in the order the node's links appear in
-  `links:`.
-- guest NIC names follow VMM device-add order; this is verified in phase 1 and the run
-  aborts if it does not hold.
-
-For `r2`, links `l2`, `l3`, `l5` appear in that order, so:
-
-| guest if | link | address |
-|---|---|---|
-| `eth0` | mgmt | `172.31.0.12/24` |
-| `eth1` | `l2` | `10.0.12.2/30` |
-| `eth2` | `l3` | `10.0.23.1/30` |
-| `eth3` | `l5` | `10.0.20.1/30` |
-
-### 4.3 Address and AS plan
+### B.3 Address/AS plan
 
 | Item | Value |
 |---|---|
-| loopbacks | `10.0.0.1/32`, `10.0.0.2/32`, `10.0.0.3/32` |
-| router ASNs | `65001`, `65002`, `65003` |
-| inter-router links | `10.0.12.0/30`, `10.0.23.0/30` |
-| host links | `10.0.10.0/30`, `10.0.20.0/30`, `10.0.30.0/30` |
-| management | `172.31.0.0/24`, gateway `172.31.0.1` |
-| guest MAC | `02:fc:00:00:<node_idx>:<if_idx>` |
+| Loopbacks | `10.0.0.1/32, .2/32, .3/32` |
+| ASNs | r1=65001 r2=65002 r3=65003 |
+| P2P links | `10.0.12.0/30`, `10.0.23.0/30` |
+| Host links | `10.0.10.0/30`, `10.0.20.0/30`, `10.0.30.0/30` |
+| Mgmt | `172.31.0.0/24`, gw `.1` |
 
----
+### B.4 Node/image model
 
-## 5. Node model
+- Base image: `lab/images/alpine-frr.ext4` (built once, no Docker) containing `alpine-base`, `frr`, `frr-openrc`, `iproute2`, `iputils`, `iperf3`, `stress-ng`, `ca-certificates`, and the `lab-agent` binary.
+- Per-node runtime copy: `lab/runtime/<lab>/<node>/rootfs.ext4` (config baked in). Copy-on-write optimization is a later improvement.
+- Rendered into image: `/etc/frr/frr.conf` (routers), `/etc/lab/node.json`, `/etc/lab/net.sh` (hosts), `/etc/init.d/lab-*` services.
+- Routers: zebra programs interface addresses from `frr.conf` (single source). Hosts: `net.sh` applies addresses/default route.
 
-### 5.1 Image strategy (v1)
-
-Per-node image **copy** with configuration baked in:
-
-```
-images/alpine-frr.ext4          base, built once
-runtime/<lab>/<node>/rootfs.ext4   copy per node, config baked in
-```
-
-Why copy instead of a shared read-only base: it removes all tmpfs/overlay plumbing from
-v1, and snapshots make rebuilds rare. Trade-off: ~200 MB per node on disk (6 nodes ≈ 1.2 GB).
-A read-only base plus a small config drive is the v2 optimisation, not a v1 requirement.
-
-### 5.2 Guest layout
-
-| Path | Purpose |
-|---|---|
-| `/etc/frr/frr.conf` | rendered per node (routers only) |
-| `/etc/lab/node.json` | identity, addresses, MACs, role |
-| `/etc/lab/net.sh` | host-style address setup (hosts only) |
-| `/etc/init.d/lab-net` | applies `net.sh`, openrc `default` runlevel |
-| `/etc/init.d/lab-agent` | starts the vsock agent |
-| `/var/log/lab/` | local logs (also captured by host) |
-
-Routers have **no** `net.sh`: zebra programs interface addresses from `frr.conf`. Hosts use
-`ip` commands from `net.sh`. This keeps the router configuration single-sourced.
-
-Rendered `frr.conf` for `r2`:
+`r2` FRR sketch:
 
 ```
-frr version 10.7
 frr defaults traditional
 hostname r2
-log syslog informational
 service integrated-vtysh-config
 !
 interface eth1
  ip address 10.0.12.2/30
-!
 interface eth2
  ip address 10.0.23.1/30
-!
 interface eth3
  ip address 10.0.20.1/30
-!
 interface lo
  ip address 10.0.0.2/32
 !
@@ -227,488 +195,178 @@ router bgp 65002
  no bgp ebgp-requires-policy
  neighbor 10.0.12.1 remote-as 65001
  neighbor 10.0.23.2 remote-as 65003
- !
  address-family ipv4 unicast
   network 10.0.0.2/32
   network 10.0.12.0/30
   network 10.0.20.0/30
   network 10.0.23.0/30
  exit-address-family
-!
 ```
 
-### 5.3 Firecracker desired state (per node)
+### B.5 Firecracker (per node)
 
-The orchestrator renders this and translates it into API calls on a per-node Unix socket
-(`runtime/<lab>/<node>/fc.sock`).
+Rendered to API calls (not necessarily written as one file): boot-source (vmlinux, `console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw`), root drive (rw), machine-config, network-interfaces (mgmt first, then data TAPs), vsock (unique CID, UDS path). **All devices before `InstanceStart`.** No hot-add.
+
+### B.6 Link model (the invariant)
+
+For link `l2 (r1 <-> r2)`:
+
+```
+guest r1 eth2 -- tap-r1-2 --+
+                            +-- br-l2 (no IP, no STP) -- fault handle
+guest r2 eth1 -- tap-r2-1 --+
+```
+
+- Exactly 2 ports, no IP on bridge, no routing on bridge.
+- Naming: `br-<link>`, `tap-<node>-<ifidx>`, mgmt `tap-<node>-0`.
+
+**Direction semantics (critical):**
+- root qdisc on `tap-r1-2` shapes packets host sends into r1 => shapes direction `r2 -> r1`.
+- to shape `r1 -> r2`, qdisc goes on `tap-r2-1`.
+- symmetric => both TAPs.
+- `ip link set <tap> down` => link down. Every fault record carries explicit `direction`.
+
+### B.7 Control plane (vsock)
+
+- Host connects to `lab/runtime/<lab>/<node>/vsock.sock` (Firecracker vsock UDS) with line-delimited JSON.
+- Guest `lab-agent` (Go, static binary) listens on vsock port; allowlisted commands only.
+
+Request: `{"id":7,"cmd":"exec","argv":["vtysh","-c","show bgp summary json"],"timeout_s":5}`
+Response: `{"id":7,"ok":true,"rc":0,"stdout":"...","stderr":"","host_ts":"..."}`
+
+Commands: `ping`, `exec` (allowlist: `vtysh`,`ip`,`ping`,`iperf3`,`tc`,`cat`,`stress-ng`), `write_file` (only `/etc/lab/`,`/etc/frr/`), `stress_start/stop`, `shutdown`. Agent enforces allowlist.
+
+### B.8 Fault model
+
+Ground-truth record (JSONL):
 
 ```json
-{
-  "boot-source": {
-    "kernel_image_path": "kernel/vmlinux",
-    "boot_args": "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw"
-  },
-  "drives": [
-    {"drive_id": "root", "path_on_host": "runtime/pure-3r3h/r2/rootfs.ext4",
-     "is_root_device": true, "is_read_only": false}
-  ],
-  "machine-config": {"vcpu_count": 1, "mem_size_mib": 256, "smt": false},
-  "network-interfaces": [
-    {"iface_id": "eth0", "host_dev_name": "tap-r2-0", "guest_mac": "02:fc:00:00:02:00"},
-    {"iface_id": "eth1", "host_dev_name": "tap-r2-1", "guest_mac": "02:fc:00:00:02:01"},
-    {"iface_id": "eth2", "host_dev_name": "tap-r2-2", "guest_mac": "02:fc:00:00:02:02"},
-    {"iface_id": "eth3", "host_dev_name": "tap-r2-3", "guest_mac": "02:fc:00:00:02:03"}
-  ],
-  "vsock": {"guest_cid": 3, "uds_path": "runtime/pure-3r3h/r2/vsock.sock"}
-}
+{"fault_id":"f-0007","experiment":"exp-...","device":"r1","component":"tap-r1-1","link":"l2","type":"link_delay",
+ "params":{"delay_ms":200,"jitter_ms":10,"direction":"r2->r1"},
+ "t_start":"...","t_end":"...","applied":true,"verified":true,"verify_detail":"qdisc netem 200ms present"}
 ```
 
-Notes:
+Catalog (v1):
 
-- **All devices are declared before `InstanceStart`.** Firecracker does not hot-add NICs.
-- `guest_cid` must be unique per running VM (3, 4, 5, ... here).
-- The kernel must be an **ELF `vmlinux`**; Alpine's `bzImage` will not work.
-- Swapping containers for a different VMM (Cloud Hypervisor) changes this block only; the
-  rest of the architecture is VMM-agnostic.
+| id | layer | apply | verify (must pass) |
+|---|---|---|---|
+| link_down | link | `ip link set <tap> down` | operstate down; probes fail |
+| link_delay | link | `tc qdisc ... netem delay X` | `tc -s` shows qdisc |
+| link_jitter | link | netem delay X Y | qdisc params |
+| link_loss | link | netem loss P% | qdisc params/counters |
+| link_corrupt | link | netem corrupt P% | qdisc params |
+| link_reorder | link | netem reorder ... | qdisc params |
+| link_bandwidth | link | tbf rate ... | qdisc params |
+| iface_flap | link | loop down/up | transition count |
+| bgp_reset | guest | `vtysh clear bgp *` | FSM leaves/returns Established |
+| bgp_withdraw | guest | remove `network` | prefix absent in peer RIB |
+| bgp_asn_mismatch | guest | wrong remote-as | session drops/mismatch |
+| router_crash | vmm | kill Firecracker | process gone/unreachable |
+| router_reboot | vmm | kill+cold boot | reboot in serial log |
+| cpu_stress | guest | stress-ng cpu | load/CPU rises |
+| mem_stress | guest | stress-ng vm | mem pressure rises |
 
-### 5.4 Boot sequence
+Interface: `Precheck/Apply/Verify/Revert` (Go interface). `Apply` without passing `Verify` fails the run.
 
-1. `preflight`: `sudo`, `/dev/kvm`, kernel file, base image, `ip`/`tc`, free memory.
-2. `plan`: load YAML, assign interfaces/MACs/CIDs, render `frr.conf` / `node.json`,
-   compute the link/bridge plan.
-3. `build`: for each node, copy base image, inject config, set up `/etc/init.d` services.
-4. `wire`: create bridges and TAPs, attach, bring up.
-5. `launch`: start Firecracker per node, apply config over the API, `InstanceStart`.
-6. `converge`: poll `show bgp summary json` until expected sessions are `Established` and
-   expected routes exist; then poll probes for a stability window.
-7. `snapshot`: one full snapshot per node, recorded in the lab manifest.
+### B.9 Telemetry
 
----
-
-## 6. Link model
-
-### 6.1 Composition
-
-A link `l2` between `r1` and `r2` becomes:
-
-```
-guest r1 eth2  --tap-r1-2--+
-                           +-- br-l2 (no IP, no STP) --+
-guest r2 eth1  --tap-r2-1--+
-```
-
-- the bridge carries no IP address and runs no routing;
-- exactly two ports, so it behaves as a two-port switch;
-- `br-l2` is the **fault handle** for the link.
-
-### 6.2 Direction semantics (the subtle part)
-
-- A root qdisc on `tap-r1-2` shapes packets the **host sends into r1**, i.e. the
-  `r2 -> r1` direction of that link.
-- To delay `r1 -> r2`, apply netem on `tap-r2-1` (the receiving TAP).
-- Symmetric delay: apply on both TAPs.
-- `ip link set tap-x down` removes the bridge port; the link stops carrying traffic in
-  both directions. That is `link_down`.
-
-Every fault record carries an explicit `direction` so this can never be ambiguous.
-
-### 6.3 Naming
-
-| Object | Pattern | Example |
-|---|---|---|
-| bridge | `br-<link_id>` | `br-l2` |
-| data TAP | `tap-<node>-<if_idx>` | `tap-r2-1` |
-| mgmt TAP | `tap-<node>-0` | `tap-r2-0` |
-
----
-
-## 7. Control plane
-
-### 7.1 Transport
-
-vsock, host to guest, plus configuration baked into the image. MMDS is not required in v1.
-
-- Each VM declares a `vsock` device at boot.
-- The host connects to `runtime/<lab>/<node>/vsock.sock` and speaks **line-delimited JSON**.
-- The guest agent listens on the same vsock port, executes an allowlisted command, and
-  returns a structured reply.
-- All timestamps in replies are host-side; guest clocks are not trusted.
-
-### 7.2 Protocol
-
-Request:
+JSONL, one record per line, host-timestamped:
 
 ```json
-{"id": 7, "cmd": "exec", "argv": ["vtysh", "-c", "show bgp summary json"], "timeout_s": 5}
+{"ts":"...","node":"r2","scope":"bgp","peer":"10.0.12.1","metric":"state","value":"Established"}
+{"ts":"...","node":"h1","scope":"probe","target":"10.0.30.2","metric":"rtt_ms","value":0.41}
 ```
 
-Response:
+Sources/cadence (1s default): `iface` `/proc/net/dev`; `qdisc` `tc -s`; `bgp` `show bgp * json`; `rib` `show ip route json`; `probe` ping/iperf3; `sys` `/proc/stat,/proc/meminfo`; `events` orchestrator transitions.
 
-```json
-{"id": 7, "ok": true, "rc": 0, "stdout": "{...}", "stderr": "", "host_ts": "2026-11-17T10:04:59.812Z"}
+Windows: `pre` (baseline, 30s), `fault`, `post` (recovery, 60s). Export only if `pre` has no gaps and is stable.
+
+### B.10 Experiment lifecycle
+
+`init -> planned -> built -> wired -> launched -> converged -> snapshotted -> baseline -> faulted -> observing -> reverted -> post -> restored -> exported` (failure -> `failed`, state kept).
+
+Layout:
+```
+experiments/<id>/
+  manifest.yaml
+  topology.resolved.yaml
+  ground_truth.jsonl
+  metrics.jsonl
+  events.jsonl
+  summary.md
 ```
 
-Command set:
+### B.11 Snapshot/reset
 
-| cmd | Purpose | Allowlist |
-|---|---|---|
-| `ping` | liveness | — |
-| `exec` | run a command | `vtysh`, `ip`, `ping`, `iperf3`, `tc`, `cat`, `stress-ng` |
-| `write_file` | push a config | paths under `/etc/lab/`, `/etc/frr/` |
-| `stress_start` | CPU/memory load | params validated |
-| `stress_stop` | stop load | — |
-| `shutdown` | clean guest stop | — |
+- Snapshot after convergence only. Full snapshot per node (mem + state).
+- Keep bridges/TAPs alive across restore; VMM reopens same TAP names.
+- After restore: reconverge + probe stability + fingerprint compare; mismatch aborts repetition.
+- Verify vsock behavior across restore in Phase 1 (open item).
 
-The allowlist lives in the agent, not only in the orchestrator.
-
-### 7.3 Why not telemetry over the network
-
-Pulling metrics over the data plane would corrupt the thing being measured. vsock is
-outside the emulated network, so it does not perturb any link. The management NIC exists
-for interactive debugging only.
-
----
-
-## 8. Fault model
-
-### 8.1 Record shape
-
-Every fault is a first-class object with the NIKA-style tuple plus enough to reproduce it:
-
-```json
-{
-  "fault_id": "f-0007",
-  "experiment_id": "exp-2026-11-17T10-00-00",
-  "device": "r1",
-  "component": "tap-r1-1",
-  "link": "l2",
-  "type": "link_delay",
-  "params": {"delay_ms": 200, "jitter_ms": 10, "direction": "r2->r1"},
-  "t_start": "2026-11-17T10:05:00.123Z",
-  "t_end": "2026-11-17T10:06:00.123Z",
-  "applied": true,
-  "verified": true,
-  "verify_detail": "qdisc present on tap-r1-1: netem delay 200ms 10ms"
-}
-```
-
-### 8.2 Catalog (pure lab)
-
-| id | layer | apply | revert | verify |
-|---|---|---|---|---|
-| `link_down` | link | `ip link set <tap> down` | `ip link set <tap> up` | operstate down; probes fail |
-| `link_delay` | link | `tc qdisc add dev <tap> root netem delay Xms` | `tc qdisc del dev <tap> root` | `tc -s qdisc` shows netem |
-| `link_jitter` | link | `... netem delay Xms Yms distribution normal` | as above | qdisc params |
-| `link_loss` | link | `... netem loss P%` | as above | qdisc params + counter |
-| `link_corrupt` | link | `... netem corrupt P%` | as above | qdisc params |
-| `link_reorder` | link | `... netem reorder P% 50%` | as above | qdisc params |
-| `link_bandwidth` | link | `... root tbf rate R burst B latency L` | as above | qdisc params |
-| `iface_flap` | link | loop down/up on interval | stop loop; leave up | N transitions in log |
-| `bgp_reset` | guest | `vtysh -c 'clear bgp *'` | — | FSM leaves/returns to Established |
-| `bgp_withdraw` | guest | `no network P` under `router bgp` | re-add `network P` | prefix gone from peer RIB |
-| `bgp_asn_mismatch` | guest | change `neighbor ... remote-as` | restore value | session drops, mismatch logged |
-| `router_crash` | vmm | `kill -9 <fc pid>` | snapshot restore | VMM gone; guest unreachable |
-| `router_reboot` | vmm | kill + cold boot | snapshot restore | reboot observed in serial log |
-| `cpu_stress` | guest | `stress-ng --cpu 0 --timeout Ts` | `stress_stop` | load average / steal time |
-| `mem_stress` | guest | `stress-ng --vm ...` | `stress_stop` | memory usage delta |
-
-Every entry implements the same interface:
-
-```python
-class Fault:
-    id: str
-    def precheck(self, lab) -> None: ...
-    def apply(self, lab) -> None: ...
-    def verify(self, lab) -> bool: ...
-    def revert(self, lab) -> None: ...
-```
-
-`apply` without a passing `verify` fails the run.
-
-### 8.3 What is deliberately absent in v1
-
-Retries, timeouts, backoff, circuit breakers and application-level overload. These need
-real services and belong to the hybrid phase; simulating them in the pure lab would be
-exactly the "pretty animation" failure mode.
-
----
-
-## 9. Telemetry model
-
-### 9.1 Records
-
-Long format, one JSON object per line, host-timestamped:
-
-```json
-{"ts":"2026-11-17T10:04:59.500Z","node":"r2","scope":"iface","iface":"eth1","metric":"rx_bytes","value":812311}
-{"ts":"2026-11-17T10:04:59.500Z","node":"r2","scope":"qdisc","iface":"eth1","metric":"backlog_bytes","value":0}
-{"ts":"2026-11-17T10:04:59.500Z","node":"r2","scope":"bgp","peer":"10.0.12.1","metric":"state","value":"Established"}
-{"ts":"2026-11-17T10:04:59.500Z","node":"r1","scope":"rib","metric":"ipv4_routes","value":6}
-{"ts":"2026-11-17T10:04:59.500Z","node":"h1","scope":"probe","target":"10.0.30.2","metric":"rtt_ms","value":0.41}
-{"ts":"2026-11-17T10:04:59.500Z","node":"r2","scope":"sys","metric":"cpu_user_pct","value":3.1}
-```
-
-### 9.2 Sources
-
-| Scope | Source | Cadence |
-|---|---|---|
-| `iface` | `/proc/net/dev` in guest | 1 s |
-| `qdisc` | `tc -s qdisc show dev <if>` | 1 s |
-| `bgp` | `vtysh -c 'show bgp summary json'` / `neighbors json` | 1 s |
-| `rib` | `vtysh -c 'show ip route json'` | 1 s |
-| `probe` | `iputils-ping` (and `iperf3` runs) from `probes:` | 1 s |
-| `sys` | `/proc/stat`, `/proc/meminfo` in guest | 1 s |
-| `events` | orchestrator state transitions | on change |
-
-### 9.3 Baseline and windows
-
-Each experiment declares windows relative to `t_start`:
-
-| Window | Meaning |
-|---|---|
-| `pre` | 30 s before injection, used for the baseline envelope |
-| `fault` | injection to revert |
-| `post` | 60 s after revert, used for recovery |
-
-A run is only exported if the `pre` window has no gaps and passes a stability check.
-
----
-
-## 10. Experiment lifecycle
+### B.12 Orchestrator (Go) layout
 
 ```
-init -> planned -> built -> wired -> launched -> converged
-     -> snapshotted -> baseline -> faulted -> observing
-     -> reverted -> post -> restored -> exported
-```
-
-Any failure moves the experiment to `failed` and leaves the state directory intact for
-post-mortem.
-
-### 10.1 Directory layout
-
-```
-experiments/<experiment_id>/
-  manifest.yaml            # topology path, seed, fault schedule, windows, versions
-  topology.resolved.yaml   # fully expanded: ifaces, MACs, CIDs, rendered configs
-  ground_truth.jsonl       # one line per fault
-  metrics.jsonl            # telemetry
-  events.jsonl             # BGP/iface state transitions
-  summary.md               # human-readable: what was injected, what changed
-```
-
-### 10.2 Reading a run
-
-`summary.md` answers, without opening the raw data:
-
-- what was injected, where, for how long;
-- which sessions dropped and when;
-- which probes changed (RTT, loss) and by how much;
-- which routes disappeared and from which RIBs;
-- when recovery completed;
-- whether verification passed.
-
----
-
-## 11. Snapshot and reset
-
-- Snapshot **after** convergence, never during a fault.
-- Full snapshot per node: memory file plus device state.
-- Bridges and TAPs are **not** destroyed between runs. The VMM reopens the same TAP names
-  on restore, so keeping them alive is a requirement, not an optimisation.
-- After restore: wait for BGP reconvergence and probe stability, then compare a metric
-  fingerprint against the pre-fault snapshot. A mismatch aborts the repetition.
-
-Open item to verify in phase 1: **vsock behaviour across snapshot restore.** If the
-session does not survive, the agent reconnects on the next request; the orchestrator must
-not assume a persistent connection.
-
----
-
-## 12. Orchestrator
-
-### 12.1 Modules
-
-| Module | Responsibility | Needs root |
-|---|---|---|
-| `topology.py` | parse/validate YAML, assign ifaces/MACs/CIDs, render configs | no |
-| `net.py` | bridges, TAPs, attach/detach, qdisc apply/clear, teardown | yes |
-| `vm.py` | Firecracker API, boot, states, snapshot/restore, serial logs | yes |
-| `guest.py` | vsock client, exec, readiness, file push | no |
-| `inject.py` | fault classes, registry, apply/verify/revert | yes (link), no (guest) |
-| `telemetry.py` | pollers, clock, writers, gap detection | no |
-| `experiment.py` | state machine, windows, reset, export | yes |
-| `cli.py` | command surface | — |
-| `agent/agent.py` | in-guest vsock server, allowlist | — (runs in guest) |
-
-### 12.2 CLI
-
-```
-lab build    -f lab/topologies/pure-3r3h.yaml
-lab up
-lab status
-lab snapshot --name converged
-lab run      --fault link_delay --target l2 --params delay_ms=200 --observe 60
-lab restore  --name converged
-lab export   --experiment <id>
-lab down     --clean
-```
-
-`lab down` removes TAPs, bridges and Firecracker processes, but never the images.
-
-### 12.3 State
-
-```
-lab/runtime/<lab_name>/
-  lab.json                 # resolved plan + status
-  <node>/rootfs.ext4
-  <node>/fc.sock
-  <node>/vsock.sock
-  <node>/serial.log
-  snaps/<name>/<node>.{snap,mem}
-```
-
-`lab/runtime/` is generated and git-ignored.
-
----
-
-## 13. Repository layout
-
-```
-sandbox-lab/
-  docs/
-    00-PREREQUISITES.md
-    01-PROJECT.md
-    02-ARCHITECTURE.md
+/home/shivam/FaultTown/
+  docs/                      # 00-03
   lab/
-    images/                  # build scripts (no Docker)
-      build-alpine.sh
-      build-image.sh
-    kernel/                  # vmlinux from Firecracker CI artifacts
-    topologies/
-      pure-3r3h.yaml
+    images/                  # build-alpine.sh, build-image.sh (no Docker)
+    kernel/                  # vmlinux (Firecracker CI)
+    topologies/pure-3r3h.yaml
     runtime/                 # generated, git-ignored
-  orchestrator/
-    topology.py net.py vm.py guest.py inject.py telemetry.py experiment.py cli.py
-  agent/
-    agent.py
+  cmd/
+    lab/main.go              # CLI
+    lab-agent/main.go        # guest agent
+  internal/
+    topology/                # load/validate/render/assign
+    net/                     # bridges, TAPs, tc, teardown (root)
+    vm/                      # Firecracker API, boot, snapshot/restore
+    guest/                   # vsock client, exec/readiness
+    fault/                   # catalog + apply/verify/revert
+    telemetry/               # pollers, writers, gap detection
+    experiment/              # state machine, windows, export
   configs/
-    frr/frr.conf.j2
-    guest/net.sh.j2
-    guest/node.json.j2
+    frr/frr.conf.tmpl
+    guest/net.sh.tmpl
+    guest/node.json.tmpl
   experiments/               # generated, git-ignored
-  tests/
+  go.mod
 ```
 
----
+CLI (v1): `lab build|up|status|snapshot|run|restore|export|down [--clean]`.
 
-## 14. Security and isolation
+### B.13 Security/isolation
 
-Guests are isolated from each other by the hypervisor, which is why this architecture
-satisfies "no shared kernel". Within the host:
+- MicroVM boundary = isolation between nodes (satisfies no shared kernel).
+- Orchestrator runs as root (CAP_NET_ADMIN for bridges/TAPs/tc); prefix-scoped teardown (`br-l*`,`tap-*`).
+- Agent allowlist, no shell interpolation, no host FS access beyond image.
+- No secrets in specs. Jailer = hardening step later.
 
-- the orchestrator runs as root because bridges, TAPs and `tc` require `CAP_NET_ADMIN`;
-- the scope is a dedicated state directory plus a naming prefix (`br-l*`, `tap-*`);
-- teardown is prefix-scoped so it cannot delete unrelated host interfaces;
-- the agent executes an allowlist only; no shell interpolation;
-- no secrets in topology files; no guest has host filesystem access beyond its own image.
+### B.14 Sharp edges (verify, don't assume)
 
-The `jailer` is out of scope for v1 (single-user lab) and noted as a hardening step.
+1. x86_64 Firecracker needs ELF `vmlinux` (not bzImage).
+2. Guest NIC order == device-add order; abort if mismatch.
+3. `root=/dev/vda` matches root drive.
+4. netem direction on TAPs (B.6); symmetric = both ends.
+5. TAPs/bridges persist across snapshot restore.
+6. vsock across snapshot restore (reconnect if needed).
+7. Kernel has netns/netlink/virtio needed by FRR; confirm in Phase 1.
+8. `stress-ng` present in image.
+9. Stagger concurrent boots to reduce timing noise.
 
----
+### B.15 Validation
 
-## 15. Fidelity boundaries
+| Check | Pass |
+|---|---|
+| fault verified | 100% verify() pass |
+| observable effect | probe/metric delta above baseline noise |
+| no false effect | off-path link fault leaves probe unchanged |
+| baseline stability | gap-free; variance documented |
+| reset determinism | post-restore fingerprint matches |
+| BGP correctness | RIB matches plan |
+| repeatability | N runs -> same affected set |
 
-See `01-PROJECT.md` §8 for the full contract. Summary:
+Cross-validate later (Phase 10): reproduce link-down/delay in real lab (e.g. EVE-NG) and compare effect shape/direction, not exact timings.
 
-- real: guest kernel, FRR/BGP, forwarding, `tc` semantics, process/kernel behaviour;
-- not real: ASICs, optics, line rate, buffers, hardware faults, scale, application retries.
+## C. Phase 5 gate (recorded)
 
-Therefore: convergence *shapes* and affected sets are meaningful; exact convergence
-*seconds* are host-load dependent and must be reported as distributions, not single values.
-
----
-
-## 16. Sharp edges to verify (not assume)
-
-1. Firecracker x86_64 requires an ELF `vmlinux`; the CI kernel satisfies this.
-2. Guest NIC enumeration order must follow device-add order; abort if not.
-3. `root=/dev/vda` and the rest of the kernel cmdline must match the root drive.
-4. netem direction on TAPs (§6.2); symmetric faults need both ends.
-5. TAPs and bridges must persist across snapshot restore.
-6. vsock connectivity across snapshot restore.
-7. FRR needs netlink/namespace support in the chosen kernel; test `vtysh` in phase 1.
-8. `stress-ng` must be present in the Alpine image for CPU/memory faults.
-9. Concurrent Firecracker boots should be staggered to keep convergence timing sane.
-
----
-
-## 17. Validation plan
-
-The project's credibility rests on these checks, not on the dashboard.
-
-| Check | Method | Pass condition |
-|---|---|---|
-| Fault actually applied | `verify()` per fault | 100% pass |
-| Fault has observable effect | targeted probe changes | effect size above baseline noise |
-| No false effect | fault on a link not in a probe's path | probe unchanged beyond noise |
-| Baseline stability | 3 runs, compare variance | variance documented, no drift |
-| Reset determinism | snapshot → restore → fingerprint | identical fingerprint |
-| BGP correctness | expected RIB entries per router | exact match to plan |
-| Repeatability | same fault, N repetitions | same affected set every time |
-
-Later, cross-validation: reproduce one link-down and one delay scenario in a real lab
-(e.g. the EVE-NG environment from the internship) and compare the **direction and shape**
-of the effect, not the exact timings.
-
----
-
-## 18. Phase plan
-
-### Phase 0 — preflight
-- [ ] confirm `sudo`, `/dev/kvm`, Firecracker version
-- [ ] fetch Firecracker CI `vmlinux` into `lab/kernel/`
-- [ ] confirm Alpine `main` + `community` reachable
-- [ ] confirm host has `ip`, `tc`, `mkfs.ext4`
-
-### Phase 1 — image and one VM
-- [ ] build Alpine rootfs with `apk --root` (frr, iproute2, python3, stress-ng, iperf3)
-- [ ] `mkfs.ext4 -d` into a base image
-- [ ] boot one Firecracker VM, serial shell, `vtysh -c 'show version'`
-- [ ] confirm guest NIC order and vsock exec
-- [ ] create and restore a snapshot; record whether vsock survives
-
-### Phase 2 — links
-- [ ] `net.py`: bridge + two TAPs, idempotent create/destroy
-- [ ] two VMs, ping across one link
-- [ ] apply `netem delay`, confirm RTT shift in the correct direction
-
-### Phase 3 — full topology
-- [ ] render `frr.conf` for all routers from YAML
-- [ ] 3 routers + 3 hosts, 4 eBGP sessions Established
-- [ ] h1 ↔ h3 reachable through r1-r2-r3; h2 reachable
-
-### Phase 4 — control plane
-- [ ] guest agent with allowlist
-- [ ] orchestrator drives `vtysh`, readiness checks, reboot detection
-
-### Phase 5 — telemetry
-- [ ] all pollers, 1 s cadence, host timestamps
-- [ ] gap-free 60 s baseline
-- [ ] events stream for BGP/iface transitions
-
-### Phase 6 — faults and experiments
-- [ ] all 15 faults implement `apply/verify/revert`
-- [ ] experiment state machine, windows, export, `summary.md`
-- [ ] one end-to-end labeled experiment per fault family
-
-### Phase 7 — determinism
-- [ ] snapshot all nodes post-convergence
-- [ ] restore + reconverge + fingerprint equality
-- [ ] N repetitions of the full catalog
-
-### Phase 8 — hybrid (later)
-- [ ] services as hosts, placement across routers
-- [ ] service telemetry, load generator
-- [ ] retry/timeout/overload faults
-- [ ] dataset comparability with RCAEval schemas
+Before K8s integration decide: runtime (Kata vs firecracker-containerd vs other microVM path), CNI scope (meshnet-style tap plugin vs deeper rewrite), and fallback. Do not assume now.
