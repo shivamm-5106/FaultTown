@@ -17,7 +17,7 @@
 
 - **Topology as code:** a topology spec (YAML now; CRD later) declares nodes, links, dependencies.
 - **MicroVM nodes:** each router/switch/host is a Firecracker microVM — strong isolation, fast boot/reset.
-- **Custom CNI plugin (Go):** instead of one flat network, create a separate virtual link per spec edge and attach it to the microVM through a TAP. Every link is its own interface, so any single link can be degraded, cut or flapped.
+- **Custom CNI plugin (Go, our own):** instead of one flat network, create a separate virtual link per spec edge and attach it to the microVM through a TAP. Every link is its own interface, so any single link can be degraded, cut or flapped. Other projects are reference/validation only, not final decisions.
 - **Fault-injection engine:** link faults (delay/loss/cut), router faults (BGP reset/withdraw/crash), host faults (CPU/memory/freeze), service faults — each logged with ground truth.
 - **Telemetry and analysis:** metrics from every node/link, a layered dependency graph, propagation analysis (blast radius, propagation delay, recovery time).
 - **Dashboard (React):** live topology, fault controls, failure spread, experiment replay.
@@ -115,7 +115,7 @@ Mapping (v1 pure network): `delay/loss` = direct. `cpu/mem` = partial (router !=
 
 ## 11. Risks / limits (honest)
 
-- Existing pieces exist separately (meshnet/KNE/Kata/tc-redirect-tap) — "rewrite CNI" is risky; defensible scope is meshnet-style plugin for tap-based microVMs (Phase 6).
+- Existing pieces exist separately (meshnet/KNE/Kata/tc-redirect-tap) — used as **reference/validation only**, not dependencies or final decisions. FaultTown will write its **own CNI**; this is risky, so we borrow proven mechanisms where they fit and validate against them.
 - K8s+Firecracker is hard (KVM/nested virt); firecracker-containerd K8s compatibility is limited; Kata is more mature but runtime is a Phase 5 gate.
 - FRR on Linux != vendor hardware; fast-network effects not reproduced.
 - Injected/synthetic faults => care with real-world generalization claims.

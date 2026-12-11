@@ -54,7 +54,9 @@ Controller / Orchestrator (Go)
 
 Standard Kubernetes CNI gives a flat pod network. FaultTown cannot use that.
 
-Target CNI behavior (meshnet-style, tap-based microVMs):
+**Decision:** FaultTown writes its **own CNI plugin in Go** for tap-based microVM topologies. Others are reference/validation only.
+
+CNI behavior (our own):
 - read topology spec (links/edges);
 - for each edge create a dedicated point-to-point link;
 - attach one endpoint interface per side (TAP/tap-backed path into microVM);
@@ -62,7 +64,7 @@ Target CNI behavior (meshnet-style, tap-based microVMs):
 
 Result: `link l2` maps to a concrete bridge/TAP pair (or equivalent), so `delay/loss/cut/flap` hits only that link. This is the same invariant the v1 slice enforces locally.
 
-Reference study (Phase 5): meshnet-cni, KNE, Kata veth/tap + TC redirection, firecracker-containerd `tc-redirect-tap`.
+**Reference/validation only (not dependencies, not final decisions):** meshnet-cni, KNE, Kata veth/tap + TC redirection, firecracker-containerd `tc-redirect-tap`. Study them to validate behavior and borrow proven mechanisms where they fit.
 
 ### A.4 Fault model (target)
 
@@ -367,6 +369,8 @@ CLI (v1): `lab build|up|status|snapshot|run|restore|export|down [--clean]`.
 
 Cross-validate later (Phase 10): reproduce link-down/delay in real lab (e.g. EVE-NG) and compare effect shape/direction, not exact timings.
 
-## C. Phase 5 gate (recorded)
+## C. Gates (recorded)
 
-Before K8s integration decide: runtime (Kata vs firecracker-containerd vs other microVM path), CNI scope (meshnet-style tap plugin vs deeper rewrite), and fallback. Do not assume now.
+- **CNI (decided):** FaultTown will build its own Go CNI plugin for microVM topologies. meshnet-cni/KNE/Kata/fc-containerd/tc-redirect-tap are reference/validation only.
+- **Phase 5 gate (open):** microVM runtime (Kata vs firecracker-containerd vs other) and K8s integration details. Do not assume.
+- **Fallback (open):** decide when building our own CNI if microVM-on-K8s stalls.

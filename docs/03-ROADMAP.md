@@ -50,10 +50,10 @@ Bottom-up. Each layer stands on the one below it. Nothing is built before you un
 ## Part 4 — Build your own platform
 
 ### Phase 6: Topology controller and CNI plugin in Go (L)  [`LATER`]
-- **Build:** topology CRD, controller that reconciles it, CNI plugin creating one TAP per link (meshnet-style for tap-based microVMs).
+- **Build:** topology CRD, controller that reconciles it, and **our own CNI plugin** (Go) creating one TAP per link for microVM nodes. meshnet-cni/KNE/Kata/fc-containerd/tc-redirect-tap are reference/validation only, not dependencies.
 - **Grow:** 2 nodes/1 link -> 3 routers -> full lab.
 - **Done when:** Phase 2/4 topology deploys from your own spec and passes the same tests.
-- **Risk:** riskiest part; prefer building on proven mechanisms (meshnet-style + tc-redirect-tap) over a full rewrite.
+- **Risk:** riskiest part; borrow proven mechanisms where they fit and validate against reference implementations, but the final CNI is ours.
 
 ### Phase 7: Fault engine and experiment runner (M)  [`LATER`]
 - **Build:** fault catalog, experiment runner (boot, warm up, inject, hold, revert, reset), automatic ground-truth labels.
@@ -80,7 +80,7 @@ Bottom-up. Each layer stands on the one below it. Nothing is built before you un
 | Gate | When | Question | Default now |
 |---|---|---|---|
 | Runtime | Phase 5 | Kata vs firecracker-containerd vs other | decide at gate |
-| CNI scope | Phase 6 | meshnet-style tap plugin vs deeper rewrite | prefer proven mechanisms |
+| CNI | Phase 6 | — | **decided: our own Go CNI** (others reference/validation only) |
 | Fallback if microVM-on-K8s stalls | Phase 5 | alternative path | decide when building our CNI |
 | Phase 2 | any time | do containerlab/Kathará learning lab? | optional, nothing depends |
 
